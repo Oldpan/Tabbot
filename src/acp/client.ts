@@ -662,7 +662,19 @@ export class AcpClient {
 
     const byteLimit = params.outputByteLimit ?? 256_000;
 
-    const child = spawn(params.command, params.args ?? [], {
+    // ACP agents may pass the full command line as a single string in `command`
+    // (e.g. "ls -la /path") with empty args. Join command + args and use
+    // shell: true so the shell handles parsing. Arguments are single-quoted to
+    // preserve spaces and special characters.
+    const args = params.args ?? [];
+    const shellCommand =
+      args.length > 0
+        ? [params.command, ...args]
+            .map((a) => `'${a.replace(/'/g, "'\\''")}'`)
+            .join(' ')
+        : params.command;
+
+    const child = spawn(shellCommand, [], {
       cwd,
       env: {
         ...process.env,
@@ -672,6 +684,7 @@ export class AcpClient {
         }, {}),
       },
       stdio: ['ignore', 'pipe', 'pipe'],
+      shell: true,
     });
 
     const state = { child, output: '', truncated: false, byteLimit };
@@ -690,6 +703,11 @@ export class AcpClient {
 
     child.stdout?.on('data', onData);
     child.stderr?.on('data', onData);
+
+    // Handle spawn errors to prevent uncaught exception crashes.
+    child.on('error', (err) => {
+      state.output += `\nSpawn error: ${err.message}`;
+    });
 
     return terminalId;
   }
