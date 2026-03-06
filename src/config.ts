@@ -57,6 +57,9 @@ function createConfigSchema(defaults: {
     feishuVerificationToken: z.string().optional(),
     feishuListenPort: z.number().int().min(1).max(65535).default(3030),
 
+    slackBotToken: z.string().optional(),
+    slackAppToken: z.string().optional(),
+
     acpAgentCommand: z.string().min(1).default('npx'),
     acpAgentArgs: z
       .array(z.string())
@@ -220,6 +223,11 @@ async function runFirstTimeSetup(params: {
       feishuListenPort = await askPortWithDefault(rl, 'Feishu listen port', 3030);
     }
 
+    const slackBotToken = await askOptional(rl, 'Slack bot token (xoxb-..., optional)');
+    const slackAppToken = slackBotToken
+      ? await askOptional(rl, 'Slack app token (xapp-..., optional)')
+      : '';
+
     const raw: Record<string, unknown> = {
       workspaceRoot,
       dbPath,
@@ -240,6 +248,8 @@ async function runFirstTimeSetup(params: {
     if (feishuAppId && feishuAppSecret) {
       raw.feishuListenPort = feishuListenPort;
     }
+    if (slackBotToken) raw.slackBotToken = slackBotToken;
+    if (slackAppToken) raw.slackAppToken = slackAppToken;
 
     params.output.write('\nSaved config. You can edit it later at:\n');
     params.output.write(`${params.file}\n\n`);
