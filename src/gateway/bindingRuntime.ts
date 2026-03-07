@@ -26,7 +26,7 @@ export class BindingRuntime {
   private queue: Promise<unknown> = Promise.resolve();
   private activeSink: OutboundSink | null = null;
 
-  private pendingPermission: PermissionRequest | null = null;
+  private pendingPermissions = new Map<string, PermissionRequest>();
   private pendingPermissionActorUserId: string | null = null;
 
   private currentRunId: string | null = null;
@@ -178,7 +178,7 @@ export class BindingRuntime {
           });
         },
         onPermissionRequest: (req) => {
-          this.pendingPermission = req;
+          this.pendingPermissions.set(String(req.requestId), req);
           this.pendingPermissionActorUserId = this.currentActorUserId;
 
           const toolKind = toToolKind(req.params.toolCall?.kind);
@@ -205,8 +205,7 @@ export class BindingRuntime {
                   kind: 'selected',
                   optionId: option.optionId,
                 });
-                this.pendingPermission = null;
-                this.pendingPermissionActorUserId = null;
+                this.pendingPermissions.delete(String(req.requestId));
                 this.enqueueSinkWrite(async () => {
                   const sink = this.activeSink;
                   if (!sink) return;
@@ -228,8 +227,7 @@ export class BindingRuntime {
                   kind: 'selected',
                   optionId: option.optionId,
                 });
-                this.pendingPermission = null;
-                this.pendingPermissionActorUserId = null;
+                this.pendingPermissions.delete(String(req.requestId));
                 this.enqueueSinkWrite(async () => {
                   const sink = this.activeSink;
                   if (!sink) return;
@@ -336,7 +334,8 @@ export class BindingRuntime {
   }
 
   getPendingPermission(): PermissionRequest | null {
-    return this.pendingPermission;
+    const entries = [...this.pendingPermissions.values()];
+    return entries[entries.length - 1] ?? null;
   }
 
   async selectPermissionOption(
@@ -344,7 +343,8 @@ export class BindingRuntime {
     sink: OutboundSink,
     actorUserId?: string,
   ): Promise<void> {
-    const pr = this.pendingPermission;
+    const entries = [...this.pendingPermissions.values()];
+    const pr = entries[entries.length - 1] ?? null;
     if (!pr) {
       await sink.sendText('No pending permission request.');
       return;
@@ -379,8 +379,7 @@ export class BindingRuntime {
       optionId: opt.optionId,
     });
 
-    this.pendingPermission = null;
-    this.pendingPermissionActorUserId = null;
+    this.pendingPermissions.delete(String(pr.requestId));
     await sink.sendText(`OK: selected option ${idx} (${opt.name})`);
   }
 
@@ -393,13 +392,18 @@ export class BindingRuntime {
     requestId?: string;
     actorUserId?: string;
   }): Promise<{ ok: boolean; message: string }> {
-    const pr = this.pendingPermission;
-    if (!pr) {
-      return { ok: false, message: 'No pending permission request.' };
-    }
-
-    if (params.requestId && String(pr.requestId) !== params.requestId) {
-      return { ok: false, message: 'Permission request expired.' };
+    let pr: PermissionRequest | undefined;
+    if (params.requestId) {
+      pr = this.pendingPermissions.get(params.requestId);
+      if (!pr) {
+        return { ok: false, message: 'Permission request expired.' };
+      }
+    } else {
+      const entries = [...this.pendingPermissions.values()];
+      pr = entries[entries.length - 1];
+      if (!pr) {
+        return { ok: false, message: 'No pending permission request.' };
+      }
     }
 
     if (!this.isPermissionActorAuthorized(params.actorUserId)) {
@@ -436,8 +440,7 @@ export class BindingRuntime {
         kind: 'selected',
         optionId: selected.optionId,
       });
-      this.pendingPermission = null;
-      this.pendingPermissionActorUserId = null;
+      this.pendingPermissions.delete(String(pr.requestId));
 
       return {
         ok: true,
@@ -449,8 +452,7 @@ export class BindingRuntime {
     }
 
     await this.client.respondPermission(pr, { kind: 'cancelled' });
-    this.pendingPermission = null;
-    this.pendingPermissionActorUserId = null;
+    this.pendingPermissions.delete(String(pr.requestId));
     return { ok: true, message: 'OK: cancelled permission request.' };
   }
 
@@ -526,6 +528,8 @@ export class BindingRuntime {
         this.currentActorUserId = null;
         this.toolCallTitles = new Map<string, string>();
         this.toolCallTextBreaks = new Set<string>();
+        this.pendingPermissions.clear();
+        this.pendingPermissionActorUserId = null;
       }
     });
 

@@ -734,9 +734,21 @@ export class AcpClient {
     const state = this.terminals.get(params.terminalId);
     if (!state) throw new Error(`Unknown terminalId: ${params.terminalId}`);
 
+    // If the process already exited, resolve immediately.
+    if (state.child.exitCode !== null || state.child.signalCode !== null) {
+      return Promise.resolve({
+        exitCode: state.child.exitCode,
+        signal: state.child.signalCode,
+      });
+    }
+
     return new Promise((resolve) => {
       state.child.once('exit', (code, signal) => {
         resolve({ exitCode: code, signal });
+      });
+      // Also listen for 'error' in case spawn fails after wait is registered.
+      state.child.once('error', () => {
+        resolve({ exitCode: null, signal: null });
       });
     });
   }
