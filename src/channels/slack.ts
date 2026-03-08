@@ -122,19 +122,27 @@ export async function startSlack(
         scopeUserId: SHARED_CHAT_SCOPE_USER_ID,
       };
 
-      const sink = createSlackSink(client as WebClient, channelId, replyThreadTs, userId);
+      const rawSink = createSlackSink(client as WebClient, channelId, replyThreadTs, userId);
       const msgTs = (event as { ts: string }).ts;
+      let typing: ReturnType<typeof startTypingStatus> | null = null;
+      const sink = withTypingTrigger(
+        rawSink,
+        () => { typing = startTypingStatus(client as WebClient, channelId, replyThreadTs); },
+        (status) => { typing?.update(status); },
+      );
 
       await addReaction(client as WebClient, channelId, msgTs, 'thinking_face');
 
       void router
         .handleUserMessage(key, text, sink)
         .then(async () => {
+          typing?.stop();
           await sink.flush();
           await removeReaction(client as WebClient, channelId, msgTs, 'thinking_face');
           await addReaction(client as WebClient, channelId, msgTs, 'white_check_mark');
         })
         .catch(async (error) => {
+          typing?.stop();
           log.error('Slack app_mention router error', error);
           await removeReaction(client as WebClient, channelId, msgTs, 'thinking_face');
           await addReaction(client as WebClient, channelId, msgTs, 'x');
@@ -184,18 +192,27 @@ export async function startSlack(
         scopeUserId: null, // DMs: isolated per user
       };
 
-      const sink = createSlackSink(client as WebClient, channelId, threadTs, userId);
+      const rawSink = createSlackSink(client as WebClient, channelId, threadTs, userId);
+      const statusThreadTs = msg.thread_ts ?? msg.ts;
+      let typing: ReturnType<typeof startTypingStatus> | null = null;
+      const sink = withTypingTrigger(
+        rawSink,
+        () => { typing = startTypingStatus(client as WebClient, channelId, statusThreadTs); },
+        (status) => { typing?.update(status); },
+      );
 
       await addReaction(client as WebClient, channelId, msg.ts, 'thinking_face');
 
       void router
         .handleUserMessage(key, text, sink)
         .then(async () => {
+          typing?.stop();
           await sink.flush();
           await removeReaction(client as WebClient, channelId, msg.ts, 'thinking_face');
           await addReaction(client as WebClient, channelId, msg.ts, 'white_check_mark');
         })
         .catch(async (error) => {
+          typing?.stop();
           log.error('Slack DM router error', error);
           await removeReaction(client as WebClient, channelId, msg.ts, 'thinking_face');
           await addReaction(client as WebClient, channelId, msg.ts, 'x');
@@ -243,4 +260,86 @@ async function removeReaction(
   } catch {
     // best-effort
   }
+}
+
+async function setThreadStatus(
+  client: WebClient,
+  channelId: string,
+  threadTs: string,
+  status: string,
+): Promise<void> {
+  try {
+    await (client as unknown as { apiCall: (method: string, args: Record<string, unknown>) => Promise<unknown> })
+      .apiCall('assistant.threads.setStatus', { channel_id: channelId, thread_ts: threadTs, status });
+  } catch {
+    // best-effort: requires assistant feature enabled on the Slack app
+  }
+}
+
+function withTypingTrigger(
+  sink: OutboundSink & { flush: () => Promise<void> },
+  onFirstOutput: () => void,
+  onStatusUpdate?: (status: string) => void,
+): OutboundSink & { flush: () => Promise<void> } {
+  let triggered = false;
+  const trigger = () => {
+    if (!triggered) {
+      triggered = true;
+      onFirstOutput();
+    }
+  };
+  return {
+    ...sink,
+    sendText: async (text) => { trigger(); return sink.sendText(text); },
+    sendAgentText: sink.sendAgentText
+      ? async (text) => { trigger(); onStatusUpdate?.('is typing...'); return sink.sendAgentText!(text); }
+      : undefined,
+    sendUi: sink.sendUi
+      ? async (event) => {
+          trigger();
+          if (event.kind === 'tool' && onStatusUpdate) {
+            if (event.stage === 'complete') {
+              onStatusUpdate('is typing...');
+            } else {
+              const label = extractToolStatusLabel(event.title);
+              onStatusUpdate(label);
+            }
+          }
+          return sink.sendUi!(event);
+        }
+      : undefined,
+    requestPermission: sink.requestPermission
+      ? async (req) => { trigger(); return sink.requestPermission!(req); }
+      : undefined,
+  };
+}
+
+function extractToolStatusLabel(title: string): string {
+  // title 格式通常是 "search · running" 或 "read /path · started"
+  const base = title.split('·')[0].trim().toLowerCase();
+  if (!base || base === 'tool_call') return 'is typing...';
+  // 截断防止太长
+  return base.length > 40 ? base.slice(0, 40) + '...' : base;
+}
+
+function startTypingStatus(
+  client: WebClient,
+  channelId: string,
+  threadTs: string,
+): { stop: () => void; update: (status: string) => void } {
+  let currentStatus = 'is typing...';
+  void setThreadStatus(client, channelId, threadTs, currentStatus);
+  const interval = setInterval(() => {
+    void setThreadStatus(client, channelId, threadTs, currentStatus);
+  }, 3000);
+  return {
+    stop: () => {
+      clearInterval(interval);
+      void setThreadStatus(client, channelId, threadTs, '');
+    },
+    update: (status: string) => {
+      currentStatus = status || 'is typing...';
+      void setThreadStatus(client, channelId, threadTs, currentStatus);
+    },
+  };
 }
