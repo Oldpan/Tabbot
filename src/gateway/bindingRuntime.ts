@@ -28,6 +28,10 @@ export class BindingRuntime {
 
   private pendingPermissions = new Map<string, PermissionRequest>();
   private pendingPermissionActorUserId: string | null = null;
+  // Maps null-kind requestId → execute requestId when both arrive simultaneously.
+  // The execute request is hidden from the UI and auto-approved when the user
+  // approves the null-kind request.
+  private linkedExecuteRequests = new Map<string, string>();
 
   private currentRunId: string | null = null;
   private currentRunLastSeq = 0;
@@ -172,9 +176,19 @@ export class BindingRuntime {
         onClientTool: (run, event) => {
           this.enqueueSinkWrite(async () => {
             if (run.runId !== this.currentRunId) return;
-            // No-op for UI: tool updates are emitted via session/update
-            // (tool_call/tool_call_update) to avoid duplicate user messages.
-            void event;
+            // Normal tool start/end are emitted via session/update to avoid
+            // duplicate messages. Only handle errors here, because the ACP
+            // agent often goes silent after a denied tool call and the user
+            // would otherwise see no feedback in the chat.
+            if (event.phase === 'error') {
+              const sink = this.activeSink;
+              if (!sink) return;
+              const isDenied = String(event.error ?? '').includes('denied by policy');
+              const label = isDenied
+                ? `[permission denied] ${event.method}`
+                : `[tool error] ${event.method}: ${event.error ?? 'unknown error'}`;
+              await sink.sendText(formatTextCodeBlock(label));
+            }
           });
         },
         onPermissionRequest: (req) => {
@@ -239,6 +253,30 @@ export class BindingRuntime {
                 });
                 return;
               }
+            }
+          }
+
+          // Both the null-kind pre-flight and the execute request often arrive
+          // simultaneously. If a matching null-kind request is already pending
+          // (waiting for the user), link this execute request to it silently —
+          // it will be auto-approved when the user approves the null-kind one.
+          if (toolKind === 'execute') {
+            const rawTitle = String(
+              req.params.toolCall?.title ?? req.params.toolCall?.toolCallId ?? '',
+            ).trim();
+            const normalizedIncoming = normalizeCommandTitle(rawTitle);
+            const matchingNullKindId = [...this.pendingPermissions.entries()].find(
+              ([id, pending]) => {
+                if (id === String(req.requestId)) return false;
+                if (toToolKind(pending.params.toolCall?.kind) !== null) return false;
+                const t = String(pending.params.toolCall?.title ?? '').trim();
+                return normalizeCommandTitle(t) === normalizedIncoming;
+              },
+            )?.[0];
+            if (matchingNullKindId !== undefined) {
+              // Hide this execute request from the UI; link it for auto-approve.
+              this.linkedExecuteRequests.set(matchingNullKindId, String(req.requestId));
+              return;
             }
           }
 
@@ -442,6 +480,31 @@ export class BindingRuntime {
       });
       this.pendingPermissions.delete(String(pr.requestId));
 
+      // If a matching execute request was linked to this null-kind request,
+      // auto-approve or auto-deny it now to avoid asking the user twice.
+      const linkedExecuteId = this.linkedExecuteRequests.get(String(pr.requestId));
+      if (linkedExecuteId) {
+        this.linkedExecuteRequests.delete(String(pr.requestId));
+        const executeReq = this.pendingPermissions.get(linkedExecuteId);
+        if (executeReq) {
+          const executeOption = executeReq.params.options.find((o) =>
+            params.decision === 'allow'
+              ? o.kind === 'allow_once' || o.kind === 'allow_always'
+              : o.kind === 'reject_once' || o.kind === 'reject_always',
+          );
+          if (executeOption) {
+            if (params.decision === 'allow') {
+              this.toolAuth.grantOnce(this.sessionKey, 'execute', 1);
+            }
+            void this.client.respondPermission(executeReq, {
+              kind: 'selected',
+              optionId: executeOption.optionId,
+            });
+            this.pendingPermissions.delete(linkedExecuteId);
+          }
+        }
+      }
+
       return {
         ok: true,
         message:
@@ -530,6 +593,7 @@ export class BindingRuntime {
         this.toolCallTextBreaks = new Set<string>();
         this.pendingPermissions.clear();
         this.pendingPermissionActorUserId = null;
+        this.linkedExecuteRequests.clear();
       }
     });
 
@@ -1147,3 +1211,13 @@ const PERMISSION_TOOL_ARG_CONTAINER_FIELDS = new Set([
   'input',
   'params',
 ]);
+
+// Strips common prefixes ("run: ", "execute: ") so titles like "free -h" and
+// "run: free -h" are treated as the same command for auto-approve matching.
+function normalizeCommandTitle(title: string): string {
+  return title
+    .replace(/^run:\s*/i, '')
+    .replace(/^execute:\s*/i, '')
+    .trim()
+    .toLowerCase();
+}
