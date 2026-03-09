@@ -226,7 +226,7 @@ test('denyPermission returns denied message', async () => {
     workspaceRoot: '/tmp',
   });
 
-  (rt as any).pendingPermission = {
+  (rt as any).pendingPermissions.set('1', {
     requestId: 1,
     params: {
       sessionId: 'sess',
@@ -236,7 +236,7 @@ test('denyPermission returns denied message', async () => {
         { optionId: 'a1', name: 'Allow once', kind: 'allow_once' },
       ],
     },
-  };
+  });
 
   const texts: string[] = [];
   await rt.denyPermission({ sendText: async (t) => texts.push(t) } as any);
@@ -297,14 +297,14 @@ test('decidePermission rejects expired requestId', async () => {
     workspaceRoot: '/tmp',
   });
 
-  (rt as any).pendingPermission = {
+  (rt as any).pendingPermissions.set('2', {
     requestId: 2,
     params: {
       sessionId: 'sess',
       toolCall: { kind: 'execute', title: 'terminal/create' },
       options: [{ optionId: 'r1', name: 'Reject once', kind: 'reject_once' }],
     },
-  };
+  });
 
   const expired = await rt.decidePermission({ decision: 'deny', requestId: '999' });
   assert.equal(expired.ok, false);
@@ -365,14 +365,14 @@ test('decidePermission persists allow_always policy', async () => {
     workspaceRoot: '/tmp',
   });
 
-  (rt as any).pendingPermission = {
+  (rt as any).pendingPermissions.set('5', {
     requestId: 5,
     params: {
       sessionId: 'sess',
       toolCall: { kind: 'execute', title: 'terminal/create' },
       options: [{ optionId: 'a', name: 'Allow always', kind: 'allow_always' }],
     },
-  };
+  });
 
   const allowed = await rt.decidePermission({ decision: 'allow', requestId: '5' });
   assert.equal(allowed.ok, true);
@@ -434,7 +434,7 @@ test('decidePermission persists reject_always and can cancel if no option exists
   });
 
   // reject_always branch
-  (rt as any).pendingPermission = {
+  (rt as any).pendingPermissions.set('2', {
     requestId: 2,
     params: {
       sessionId: 'sess',
@@ -443,21 +443,21 @@ test('decidePermission persists reject_always and can cancel if no option exists
         { optionId: 'r2', name: 'Reject always', kind: 'reject_always' },
       ],
     },
-  };
+  });
 
   const denied = await rt.decidePermission({ decision: 'deny', requestId: '2' });
   assert.equal(denied.ok, true);
   assert.equal(toolAuth.consume('s1', 'execute'), false);
 
   // cancelled branch: allow requested but no allow option exists
-  (rt as any).pendingPermission = {
+  (rt as any).pendingPermissions.set('3', {
     requestId: 3,
     params: {
       sessionId: 'sess',
       toolCall: { kind: 'execute', title: 'terminal/create' },
       options: [{ optionId: 'r1', name: 'Reject once', kind: 'reject_once' }],
     },
-  };
+  });
 
   const cancelled = await rt.decidePermission({ decision: 'allow', requestId: '3' });
   assert.equal(cancelled.ok, true);
@@ -979,14 +979,14 @@ test('selectPermissionOption and decidePermission validate actor and pending sta
   await rt.selectPermissionOption(1, sink, 'u');
   assert.equal(texts.at(-1), 'No pending permission request.');
 
-  (rt as any).pendingPermission = {
+  (rt as any).pendingPermissions.set('10', {
     requestId: 10,
     params: {
       sessionId: 'sess',
       toolCall: { kind: 'execute', title: 'terminal/create' },
       options: [{ optionId: 'a', name: 'Allow always', kind: 'allow_always' }],
     },
-  };
+  });
   (rt as any).pendingPermissionActorUserId = 'owner';
 
   await rt.selectPermissionOption(1, sink, 'other-user');

@@ -32,6 +32,15 @@ export class BindingRuntime {
   // The execute request is hidden from the UI and auto-approved when the user
   // approves the null-kind request.
   private linkedExecuteRequests = new Map<string, string>();
+  // Reverse map: execute requestId → null-kind requestId, used when the execute
+  // request arrives before the null-kind pre-flight.  The null-kind is hidden
+  // from the UI and auto-approved when the user approves the execute request.
+  private linkedNullKindRequests = new Map<string, string>();
+  // Cache of recently-approved null-kind command titles (normalized) → approval
+  // timestamp.  Used to auto-approve the subsequent local execute permission from
+  // ensureAuthorized, which fires *after* the null-kind response is sent (the two
+  // permissions are sequential, not concurrent, so linking maps don't help here).
+  private recentlyApprovedNullKinds = new Map<string, number>();
 
   private currentRunId: string | null = null;
   private currentRunLastSeq = 0;
@@ -278,6 +287,54 @@ export class BindingRuntime {
               this.linkedExecuteRequests.set(matchingNullKindId, String(req.requestId));
               return;
             }
+
+            // Sequential case: null-kind was already approved *before* this execute
+            // arrived (the agent approved null-kind, then called terminal/create).
+            // Check the recently-approved cache; if there's a match, auto-approve.
+            log.info('[perm] execute check cache', {
+              normalizedIncoming,
+              cacheKeys: [...this.recentlyApprovedNullKinds.keys()],
+            });
+            const approvedAt = this.recentlyApprovedNullKinds.get(normalizedIncoming);
+            if (approvedAt !== undefined && Date.now() - approvedAt < 10_000) {
+              this.recentlyApprovedNullKinds.delete(normalizedIncoming);
+              this.toolAuth.grantOnce(this.sessionKey, 'execute', 1);
+              const option = req.params.options.find(
+                (o) => o.kind === 'allow_once' || o.kind === 'allow_always',
+              );
+              if (option) {
+                void this.client.respondPermission(req, {
+                  kind: 'selected',
+                  optionId: option.optionId,
+                });
+                this.pendingPermissions.delete(String(req.requestId));
+                return;
+              }
+            }
+          }
+
+          // Reverse case: null-kind pre-flight arrives after the execute request.
+          // Link the already-pending execute request to this null-kind so the user
+          // only sees a single prompt (the execute one already shown).
+          if (toolKind === null) {
+            const rawTitle = String(
+              req.params.toolCall?.title ?? req.params.toolCall?.toolCallId ?? '',
+            ).trim();
+            const normalizedIncoming = normalizeCommandTitle(rawTitle);
+            const matchingExecuteId = [...this.pendingPermissions.entries()].find(
+              ([id, pending]) => {
+                if (id === String(req.requestId)) return false;
+                if (toToolKind(pending.params.toolCall?.kind) !== 'execute') return false;
+                const t = String(pending.params.toolCall?.title ?? '').trim();
+                return normalizeCommandTitle(t) === normalizedIncoming;
+              },
+            )?.[0];
+            if (matchingExecuteId !== undefined) {
+              // Execute request is already visible to the user; link this null-kind
+              // for auto-approval when the user approves the execute request.
+              this.linkedNullKindRequests.set(matchingExecuteId, String(req.requestId));
+              return;
+            }
           }
 
           const title =
@@ -473,6 +530,26 @@ export class BindingRuntime {
       this.toolAuth.grantOnce(this.sessionKey, toolKind, 1);
     }
 
+    // When a null-kind ACP permission is approved, cache the normalized title so
+    // that the subsequent local execute permission from ensureAuthorized (which
+    // fires *after* the agent receives the approval and calls terminal/create) can
+    // be auto-approved without prompting the user a second time.
+    log.info('[perm] decidePermission', {
+      toolKind,
+      decision: params.decision,
+      title: pr.params.toolCall?.title,
+      kind: pr.params.toolCall?.kind,
+      selectedKind: selected?.kind,
+    });
+    if (toolKind === null && params.decision === 'allow' && selected) {
+      const title = String(pr.params.toolCall?.title ?? '').trim();
+      const normalized = normalizeCommandTitle(title);
+      if (normalized) {
+        this.recentlyApprovedNullKinds.set(normalized, Date.now());
+        log.info('[perm] cached null-kind approval', { normalized });
+      }
+    }
+
     if (selected) {
       await this.client.respondPermission(pr, {
         kind: 'selected',
@@ -501,6 +578,28 @@ export class BindingRuntime {
               optionId: executeOption.optionId,
             });
             this.pendingPermissions.delete(linkedExecuteId);
+          }
+        }
+      }
+
+      // Reverse case: if the approved request was an execute that had a linked
+      // null-kind pre-flight, auto-approve the null-kind too.
+      const linkedNullKindId = this.linkedNullKindRequests.get(String(pr.requestId));
+      if (linkedNullKindId) {
+        this.linkedNullKindRequests.delete(String(pr.requestId));
+        const nullKindReq = this.pendingPermissions.get(linkedNullKindId);
+        if (nullKindReq) {
+          const nullKindOption = nullKindReq.params.options.find((o) =>
+            params.decision === 'allow'
+              ? o.kind === 'allow_once' || o.kind === 'allow_always'
+              : o.kind === 'reject_once' || o.kind === 'reject_always',
+          );
+          if (nullKindOption) {
+            void this.client.respondPermission(nullKindReq, {
+              kind: 'selected',
+              optionId: nullKindOption.optionId,
+            });
+            this.pendingPermissions.delete(linkedNullKindId);
           }
         }
       }
@@ -594,6 +693,8 @@ export class BindingRuntime {
         this.pendingPermissions.clear();
         this.pendingPermissionActorUserId = null;
         this.linkedExecuteRequests.clear();
+        this.linkedNullKindRequests.clear();
+        this.recentlyApprovedNullKinds.clear();
       }
     });
 
@@ -1218,6 +1319,7 @@ function normalizeCommandTitle(title: string): string {
   return title
     .replace(/^run:\s*/i, '')
     .replace(/^execute:\s*/i, '')
+    .replace(/^`+|`+$/g, '')
     .trim()
     .toLowerCase();
 }
