@@ -265,6 +265,36 @@ export class BindingRuntime {
             }
           }
 
+          // If the command is permanently allowed via an execute prefix rule,
+          // auto-approve null-kind pre-flight requests without prompting.
+          if (toolKind === null) {
+            const rawTitle = String(
+              req.params.toolCall?.title ?? req.params.toolCall?.toolCallId ?? '',
+            ).trim();
+            const normalized = normalizeCommandTitle(rawTitle);
+            if (normalized) {
+              const policy = this.toolAuth.evaluatePersistentPolicy(
+                this.bindingKey,
+                'execute',
+                { method: 'terminal/create', params: { command: normalized } },
+              );
+              if (policy === 'allow') {
+                const option = req.params.options.find(
+                  (o) => o.kind === 'allow_always' || o.kind === 'allow_once',
+                );
+                if (option) {
+                  this.toolAuth.grantOnce(this.sessionKey, 'execute', 1);
+                  void this.client.respondPermission(req, {
+                    kind: 'selected',
+                    optionId: option.optionId,
+                  });
+                  this.pendingPermissions.delete(String(req.requestId));
+                  return;
+                }
+              }
+            }
+          }
+
           // Both the null-kind pre-flight and the execute request often arrive
           // simultaneously. If a matching null-kind request is already pending
           // (waiting for the user), link this execute request to it silently —
@@ -291,10 +321,6 @@ export class BindingRuntime {
             // Sequential case: null-kind was already approved *before* this execute
             // arrived (the agent approved null-kind, then called terminal/create).
             // Check the recently-approved cache; if there's a match, auto-approve.
-            log.info('[perm] execute check cache', {
-              normalizedIncoming,
-              cacheKeys: [...this.recentlyApprovedNullKinds.keys()],
-            });
             const approvedAt = this.recentlyApprovedNullKinds.get(normalizedIncoming);
             if (approvedAt !== undefined && Date.now() - approvedAt < 10_000) {
               this.recentlyApprovedNullKinds.delete(normalizedIncoming);
@@ -483,7 +509,7 @@ export class BindingRuntime {
   }
 
   async decidePermission(params: {
-    decision: 'allow' | 'deny';
+    decision: 'allow' | 'allow_always' | 'deny';
     requestId?: string;
     actorUserId?: string;
   }): Promise<{ ok: boolean; message: string }> {
@@ -514,9 +540,11 @@ export class BindingRuntime {
     const rejectAlways = pr.params.options.find((o) => o.kind === 'reject_always');
 
     const selected =
-      params.decision === 'allow'
-        ? (allowOnce ?? allowAlways)
-        : (rejectOnce ?? rejectAlways);
+      params.decision === 'allow_always'
+        ? (allowAlways ?? allowOnce)
+        : params.decision === 'allow'
+          ? (allowOnce ?? allowAlways)
+          : (rejectOnce ?? rejectAlways);
 
     if (selected && toolKind && selected.kind === 'allow_always') {
       this.toolAuth.setPersistentPolicy(this.bindingKey, toolKind, 'allow');
@@ -534,19 +562,14 @@ export class BindingRuntime {
     // that the subsequent local execute permission from ensureAuthorized (which
     // fires *after* the agent receives the approval and calls terminal/create) can
     // be auto-approved without prompting the user a second time.
-    log.info('[perm] decidePermission', {
-      toolKind,
-      decision: params.decision,
-      title: pr.params.toolCall?.title,
-      kind: pr.params.toolCall?.kind,
-      selectedKind: selected?.kind,
-    });
-    if (toolKind === null && params.decision === 'allow' && selected) {
+    if (toolKind === null && (params.decision === 'allow' || params.decision === 'allow_always') && selected) {
       const title = String(pr.params.toolCall?.title ?? '').trim();
       const normalized = normalizeCommandTitle(title);
       if (normalized) {
         this.recentlyApprovedNullKinds.set(normalized, Date.now());
-        log.info('[perm] cached null-kind approval', { normalized });
+        if (params.decision === 'allow_always') {
+          this.toolAuth.setAllowPrefixRule(this.bindingKey, 'execute', normalized);
+        }
       }
     }
 
@@ -565,7 +588,7 @@ export class BindingRuntime {
         const executeReq = this.pendingPermissions.get(linkedExecuteId);
         if (executeReq) {
           const executeOption = executeReq.params.options.find((o) =>
-            params.decision === 'allow'
+            params.decision !== 'deny'
               ? o.kind === 'allow_once' || o.kind === 'allow_always'
               : o.kind === 'reject_once' || o.kind === 'reject_always',
           );
@@ -590,7 +613,7 @@ export class BindingRuntime {
         const nullKindReq = this.pendingPermissions.get(linkedNullKindId);
         if (nullKindReq) {
           const nullKindOption = nullKindReq.params.options.find((o) =>
-            params.decision === 'allow'
+            params.decision !== 'deny'
               ? o.kind === 'allow_once' || o.kind === 'allow_always'
               : o.kind === 'reject_once' || o.kind === 'reject_always',
           );
@@ -607,9 +630,11 @@ export class BindingRuntime {
       return {
         ok: true,
         message:
-          params.decision === 'allow'
-            ? 'OK: allowed.'
-            : 'OK: denied.',
+          params.decision === 'allow_always'
+            ? 'OK: always allowed.'
+            : params.decision === 'allow'
+              ? 'OK: allowed.'
+              : 'OK: denied.',
       };
     }
 

@@ -280,7 +280,7 @@ export class GatewayRouter {
     platform: Platform;
     sessionKey: string;
     requestId: string;
-    decision: 'allow' | 'deny';
+    decision: 'allow' | 'allow_always' | 'deny';
     actorUserId: string;
   }): Promise<{ ok: boolean; message: string }> {
     // Permissions require a live runtime because the ACP agent is process-local.

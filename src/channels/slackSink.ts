@@ -40,6 +40,7 @@ export function createSlackSink(
 
     requestPermission: async (req) => {
       const allowActionId = `acpperm:${req.sessionKey}:${req.requestId}:allow`;
+      const allowAlwaysActionId = `acpperm:${req.sessionKey}:${req.requestId}:allow_always`;
       const denyActionId = `acpperm:${req.sessionKey}:${req.requestId}:deny`;
 
       const toolKind = req.toolKind ? ` (${req.toolKind})` : '';
@@ -64,6 +65,11 @@ export function createSlackSink(
                 text: { type: 'plain_text', text: '✅ Allow', emoji: true },
                 style: 'primary',
                 action_id: allowActionId,
+              },
+              {
+                type: 'button',
+                text: { type: 'plain_text', text: '✅ Allow Always', emoji: true },
+                action_id: allowAlwaysActionId,
               },
               {
                 type: 'button',

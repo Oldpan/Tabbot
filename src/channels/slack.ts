@@ -43,9 +43,9 @@ export async function startSlack(
     const parts = actionId.split(':');
     const sessionKey = parts[1] ?? '';
     const requestId = parts[2] ?? '';
-    const decision = parts[3] as 'allow' | 'deny' | undefined;
+    const decision = parts[3] as 'allow' | 'allow_always' | 'deny' | undefined;
 
-    if (!sessionKey || !requestId || (decision !== 'allow' && decision !== 'deny')) {
+    if (!sessionKey || !requestId || (decision !== 'allow' && decision !== 'allow_always' && decision !== 'deny')) {
       return;
     }
 
@@ -69,7 +69,11 @@ export async function startSlack(
         const originalText =
           (body as { message?: { text?: string } }).message?.text ?? '';
         const outcome =
-          decision === 'allow' ? '✅ Allowed' : '❌ Denied';
+          decision === 'allow_always'
+            ? '✅ Always Allowed'
+            : decision === 'allow'
+              ? '✅ Allowed'
+              : '❌ Denied';
         await client.chat.update({
           channel: channelId,
           ts: msgTs,
